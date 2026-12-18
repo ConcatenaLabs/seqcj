@@ -152,16 +152,49 @@ the one the end-to-end test proves.
 The full design note, including the fee model, the assembly-integrity argument and the threat model,
 is in [`docs/DESIGN.md`](docs/DESIGN.md).
 
+## Code layout
+
+Zero runtime dependencies, plain ES modules, no build step. The core lives in four files:
+
+* `coordinator.mjs` — the coordinator service (rounds, registration, assembly, broadcast), exposing
+  a `__configureForTest` hook for in-process testing.
+* `blindsig.mjs` — Chaumian RSA blind signatures. Isomorphic (no top-level `node:` imports; uses
+  WebCrypto with a dynamic `node:crypto` fallback on Node 18) and free of secret-exponent
+  arithmetic, so the desktop and browser wallets run this exact file.
+* `rsakey.mjs` — the coordinator's Node-only RSA key generation and private signing operation. Uses
+  OpenSSL (`privateDecrypt` with `RSA_NO_PADDING`) rather than a hand-rolled `modPow` so the signing
+  key is not leaked by timing.
+* `client.mjs` — the wallet-agnostic, isomorphic participant protocol. Everything needing keys,
+  coins, or transaction signing arrives through hooks, letting the regtest harness and both wallets
+  run the same protocol code.
+
+Key protocol invariants to keep intact when modifying the coordinator (detailed in
+[`docs/DESIGN.md`](docs/DESIGN.md)):
+
+* Each registration balances as `sum(inputs) = k * (denom + coord_fee) + change`; the network fee is
+  deliberately absent because the coordinator funds it from its own input.
+* Inputs must be transparent and outputs must be confidential.
+* A credential's lane is determined solely by which round-lane RSA key verifies it, never by a
+  caller-supplied field.
+* `combinerawtransaction` must be called with the coordinator's copy of the transaction first
+  (`txs[0]`), so only input signature data is merged from participants and output range proofs
+  cannot be substituted.
+* Any round with an unredeemed credential is aborted rather than broadcast, and bans only ever
+  result from the signing phase.
+
 ## Tests
 
 ```sh
-npm test    # node --test test/*.test.mjs; SEQUENTIAD names the node the end-to-end round runs
+npm run check   # syntax-check coordinator.mjs, client.mjs, and blindsig.mjs
+npm test        # node --test test/*.test.mjs; SEQUENTIAD names the node the end-to-end round runs
 ```
 
 `test/e2e-round.test.mjs` starts a real `sequentiad` regtest, funds three participants, and runs a
 complete round through the same client module the browser wallet uses — then checks that each
-participant can unblind exactly its own outputs and that the chain shows nothing but commitments. It
-skips if no daemon binary is present: the daemon is `$SEQUENTIAD`, or `~/Sequentia/src/sequentiad`.
+participant can unblind exactly its own outputs and that the chain shows nothing but commitments.
+Changes to assembly, blinding, or the fee model should be verified against this real-daemon round
+rather than a mock. It skips if no daemon binary is present: the daemon is `$SEQUENTIAD`, or
+`~/Sequentia/src/sequentiad`.
 
 CI (`.github/workflows/tests.yml`) runs `npm test` on every pull request and on `master`, with
 the `sequentiad` of the release the download page serves, so the end-to-end round runs there too.

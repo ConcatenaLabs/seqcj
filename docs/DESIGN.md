@@ -47,8 +47,9 @@ A multi-asset round therefore cannot let each lane pay its own network fee. The 
 * participants pay a **coordination fee in the asset they are mixing**, collected as an ordinary
   blinded output.
 
-So someone mixing USDX needs only USDX. That is the open fee market doing exactly the job it exists
-for, and it is what makes multi-asset rounds possible at all.
+Each participant's registration balances as `sum(inputs) = k * (denom + coord_fee) + change`, with
+the network fee deliberately absent. Someone mixing USDX needs only USDX. That is the open fee
+market doing exactly the job it exists for, and it is what makes multi-asset rounds possible at all.
 
 ## 3. The round
 

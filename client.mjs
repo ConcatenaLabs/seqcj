@@ -22,9 +22,22 @@
 // the round promised. This module cannot check it for you: it never sees a key, a blinding factor or
 // a balance. It refuses to proceed if the hook is missing rather than defaulting to "sign it".
 
-import { blind, unblind, randomU32 } from './blindsig.mjs';
+import { blind, unblind, randomU32, fromHex, toHex, validateBlindKey } from './blindsig.mjs';
+
+export { validateBlindKey };
 
 const DEFAULT_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Conservative default ceiling on per-denomination coordination fees: 1% (100 bps) of the lane
+// denomination. Callers may pass an explicit `maxCoordFeeAtoms` (including 0n) to tighten or adjust.
+export const DEFAULT_MAX_COORD_FEE_BPS = 100n;
+export const DEFAULT_MIN_PARTICIPANTS = 2;
+
+export function defaultMaxCoordFeeAtoms(denom) {
+  const d = BigInt(denom);
+  if (d <= 0n) throw new Error('round denomination must be positive');
+  return (d * DEFAULT_MAX_COORD_FEE_BPS) / 10000n;
+}
 
 function need(hooks, name) {
   const fn = hooks[name];
@@ -45,8 +58,37 @@ export async function chooseRound(hooks, assetId) {
   return null;
 }
 
+function verifyPhaseLane(roundId, lane, snapshot, phaseLabel) {
+  if (!snapshot || (snapshot.round_id !== undefined && snapshot.round_id !== roundId)) {
+    throw new Error(`${phaseLabel} snapshot is for a different round`);
+  }
+  const lanes = Array.isArray(snapshot.lanes) ? snapshot.lanes : null;
+  const current = lanes ? (lanes.find((l) => l.index === lane.index) ?? lanes[lane.index]) : null;
+  if (!current || !current.blind_key) {
+    throw new Error(`coordinator omitted lane blind_key in ${phaseLabel} phase`);
+  }
+  validateBlindKey(current.blind_key);
+  if (current.blind_key.n !== lane.blind_key.n || current.blind_key.e !== lane.blind_key.e) {
+    throw new Error(`coordinator changed blind_key between input and ${phaseLabel} phase; aborting`);
+  }
+  if (current.asset !== lane.asset
+    || BigInt(current.denom_atoms) !== BigInt(lane.denom_atoms)
+    || BigInt(current.coord_fee_atoms ?? '0') !== BigInt(lane.coord_fee_atoms ?? '0')) {
+    throw new Error(`coordinator changed lane terms in ${phaseLabel} phase; aborting`);
+  }
+}
+
 // One full round, from registration to broadcast. Returns { txid, denominations, change }.
-export async function runRound({ hooks, assetId, maxCredentials }) {
+export async function runRound({
+  hooks,
+  assetId,
+  maxCredentials,
+  maxCoordFeeAtoms,
+  minParticipants = DEFAULT_MIN_PARTICIPANTS,
+}) {
+  if (!Number.isInteger(minParticipants) || minParticipants < 2) {
+    throw new Error('minParticipants must be an integer >= 2');
+  }
   const fetchJson = need(hooks, 'fetchJson');
   const selectInputs = need(hooks, 'selectInputs');
   const proveOwnership = need(hooks, 'proveOwnership');
@@ -58,7 +100,22 @@ export async function runRound({ hooks, assetId, maxCredentials }) {
   const found = await chooseRound(hooks, assetId);
   if (!found) throw new Error('no open round is mixing that asset right now');
   const { round, lane } = found;
-  const denom = BigInt(lane.denom_atoms), coordFee = BigInt(lane.coord_fee_atoms || '0');
+  validateBlindKey(lane.blind_key);
+
+  const denom = BigInt(lane.denom_atoms);
+  if (denom <= 0n) throw new Error('round denomination must be positive');
+  const coordFee = BigInt(lane.coord_fee_atoms ?? '0');
+  if (coordFee < 0n) throw new Error('round coordination fee cannot be negative');
+  const feeCap = (maxCoordFeeAtoms !== undefined && maxCoordFeeAtoms !== null)
+    ? BigInt(maxCoordFeeAtoms)
+    : defaultMaxCoordFeeAtoms(denom);
+  if (feeCap < 0n) throw new Error('maxCoordFeeAtoms cannot be negative');
+  if (coordFee > feeCap) {
+    throw new Error(`coordination fee ${coordFee} atoms exceeds maximum allowed ${feeCap} atoms`);
+  }
+  if (!Number.isInteger(round.max_credentials) || round.max_credentials < 1) {
+    throw new Error('round max_credentials must be a positive integer');
+  }
   const cap = Math.min(maxCredentials || round.max_credentials, round.max_credentials);
   status('selecting', { round: round.round_id, lane: lane.label });
 
@@ -93,6 +150,9 @@ export async function runRound({ hooks, assetId, maxCredentials }) {
     credentials: kept.map((x) => x.blinded),
     ...(changeAddress ? { change_address: changeAddress } : {}),
   });
+  if (!Array.isArray(reg?.blind_sigs) || reg.blind_sigs.length !== kept.length) {
+    throw new Error('coordinator returned an unexpected number of blind signatures');
+  }
   const credentials = [];
   for (let i = 0; i < kept.length; i++) {
     credentials.push(await unblind(lane.blind_key, reg.blind_sigs[i], kept[i]));
@@ -106,21 +166,34 @@ export async function runRound({ hooks, assetId, maxCredentials }) {
   // making this connection come from somewhere else entirely — is the CLIENT's job, not this
   // module's: Seqognito gives the two phases separate Tor circuits, and the browser wallet says
   // plainly that it cannot.
-  await waitForPhase(fetchJson, round.round_id, 'output', sleep, status);
+  const outputRound = await waitForPhase(fetchJson, round.round_id, 'output', sleep, status);
+  verifyPhaseLane(round.round_id, lane, outputRound, 'output');
+  if (outputRound.participants !== undefined && outputRound.participants < minParticipants) {
+    throw new Error(`round entered output phase with ${outputRound.participants} participant(s); need at least ${minParticipants}`);
+  }
   const mixAddresses = [];
   for (const cred of await shuffled(credentials)) {
     const address = await freshAddress();
     mixAddresses.push(address);
     await fetchJson('/register-output', { round_id: round.round_id, credential: cred, address });
     status('registering-outputs', { registered: mixAddresses.length, of: k });
-    if (mixAddresses.length < credentials.length) await sleep(200 + Math.floor(Math.random() * 800));
+    if (mixAddresses.length < credentials.length) await sleep(200 + ((await randomU32()) % 800));
   }
 
   // ---- 5. verify + sign ----------------------------------------------------
   const signing = await waitForPhase(fetchJson, round.round_id, 'signing', sleep, status);
+  verifyPhaseLane(round.round_id, lane, signing, 'signing');
+  if (signing.participants !== undefined && signing.participants < minParticipants) {
+    throw new Error(`round has only ${signing.participants} participant(s); need at least ${minParticipants}`);
+  }
+  if (signing.mix_outputs_registered !== undefined && signing.mix_outputs_registered < k + (minParticipants - 1)) {
+    throw new Error(`round has too few mixed outputs (${signing.mix_outputs_registered}) for ${minParticipants} participants`);
+  }
+  verifyRoundTransaction({ txHex: signing.tx_hex, inputs, minParticipants, k, change, coordFee });
   status('verifying', { vsize: signing.vsize });
   const signed = await verifyAndSign(signing.tx_hex, {
-    round: signing, lane, inputs, denom, k,
+    round: signing, lane, inputs, denom, coordFee,
+    maxCoordFeeAtoms: feeCap, minParticipants, k,
     mixAddresses, changeAddress, change,
     expectedCredit: BigInt(k) * denom + change,
   });
@@ -188,6 +261,262 @@ export function verifyRoundOutputs({ mine, mixScripts, changeScript, denom, chan
   const owed = BigInt(denom) * BigInt(mixScripts.length) + BigInt(change);
   if (credited !== owed) throw new Error(`the round credits me ${credited} atoms, not the ${owed} it owes; refusing to sign`);
   return credited;
+}
+
+// Parse an Elements raw transaction hex directly so clients can verify input membership,
+// commitment confidentiality, and anonymity-set bounds without trusting coordinator metadata
+// or RPC unblinding (which passes explicit outputs through unchanged).
+export function inspectRoundTx(txHex) {
+  if (typeof txHex !== 'string' || txHex.length < 20 || txHex.length % 2 || !/^[0-9a-f]+$/i.test(txHex)) {
+    throw new Error('malformed raw transaction hex');
+  }
+  const b = fromHex(txHex);
+  let off = 0;
+  const needBytes = (n) => {
+    if (off + n > b.length) throw new Error('truncated raw transaction');
+  };
+  const readU8 = () => { needBytes(1); return b[off++]; };
+  const readU32LE = () => {
+    needBytes(4);
+    const v = (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
+    off += 4;
+    return v;
+  };
+  const readVarInt = () => {
+    const f = readU8();
+    if (f < 0xfd) return f;
+    if (f === 0xfd) {
+      needBytes(2);
+      const v = b[off] | (b[off + 1] << 8);
+      if (v < 0xfd) throw new Error('non-canonical varint');
+      off += 2;
+      return v;
+    }
+    if (f === 0xfe) {
+      const v = readU32LE();
+      if (v < 0x10000) throw new Error('non-canonical varint');
+      return v;
+    }
+    throw new Error('oversized varint');
+  };
+  const readVarBytes = () => {
+    const len = readVarInt();
+    needBytes(len);
+    const slice = b.subarray(off, off + len);
+    off += len;
+    return slice;
+  };
+
+  const version = readU32LE();
+  const flags = readU8();
+  if (flags !== 0 && flags !== 1) throw new Error('unsupported Elements transaction flags');
+
+  const vinCount = readVarInt();
+  if (vinCount < 1) throw new Error('transaction has no inputs');
+  const vin = [];
+  for (let i = 0; i < vinCount; i++) {
+    needBytes(32);
+    const rev = new Uint8Array(32);
+    for (let j = 0; j < 32; j++) rev[j] = b[off + 31 - j];
+    off += 32;
+    const rawVout = readU32LE();
+    if (rawVout === 0xffffffff) throw new Error('coinbase input is not valid in a CoinJoin round');
+    const hasIssuance = (rawVout & 0x80000000) !== 0;
+    const isPegin = (rawVout & 0x40000000) !== 0;
+    if (hasIssuance || isPegin) throw new Error('round transaction must not carry asset issuances or peg-ins');
+    const vout = (rawVout & 0x3fffffff) >>> 0;
+    const scriptSig = toHex(readVarBytes());
+    const sequence = readU32LE();
+    vin.push({ txid: toHex(rev), vout, scriptSig, sequence, witness: [] });
+  }
+
+  const voutCount = readVarInt();
+  if (voutCount < 1) throw new Error('transaction has no outputs');
+  const vout = [];
+  for (let i = 0; i < voutCount; i++) {
+    const assetPrefix = readU8();
+    let confidentialAsset = false;
+    if (assetPrefix === 0x01) { needBytes(32); off += 32; }
+    else if (assetPrefix === 0x0a || assetPrefix === 0x0b) { needBytes(32); off += 32; confidentialAsset = true; }
+    else throw new Error('malformed output asset commitment');
+
+    const valuePrefix = readU8();
+    let confidentialValue = false;
+    if (valuePrefix === 0x01) { needBytes(8); off += 8; }
+    else if (valuePrefix === 0x08 || valuePrefix === 0x09) { needBytes(32); off += 32; confidentialValue = true; }
+    else throw new Error('malformed output value commitment');
+
+    const noncePrefix = readU8();
+    let confidentialNonce = false;
+    if (noncePrefix === 0x00) { /* null nonce */ }
+    else if (noncePrefix === 0x02 || noncePrefix === 0x03) { needBytes(32); off += 32; confidentialNonce = true; }
+    else if (noncePrefix === 0x01) { needBytes(32); off += 32; }
+    else throw new Error('malformed output nonce');
+
+    const scriptPubKey = toHex(readVarBytes());
+    const isFee = scriptPubKey === '' && !confidentialAsset && !confidentialValue && noncePrefix === 0x00;
+    vout.push({
+      index: i,
+      scriptPubKey,
+      isFee,
+      confidentialAsset,
+      confidentialValue,
+      confidentialNonce,
+      hasSurjectionProof: false,
+      hasRangeProof: false,
+      isConfidential: false,
+    });
+  }
+
+  const locktime = readU32LE();
+
+  if (flags === 1) {
+    for (let i = 0; i < vinCount; i++) {
+      const issAmt = readVarBytes();
+      const infKey = readVarBytes();
+      if (issAmt.length || infKey.length) throw new Error('unexpected issuance rangeproof on input');
+      const nStack = readVarInt();
+      const stack = [];
+      for (let j = 0; j < nStack; j++) stack.push(toHex(readVarBytes()));
+      const nPegin = readVarInt();
+      if (nPegin !== 0) throw new Error('unexpected peg-in witness on input');
+      vin[i].witness = stack;
+    }
+    for (let i = 0; i < voutCount; i++) {
+      const surj = readVarBytes();
+      const rp = readVarBytes();
+      vout[i].hasSurjectionProof = surj.length > 0;
+      vout[i].hasRangeProof = rp.length > 0;
+    }
+  }
+
+  if (off !== b.length) throw new Error('trailing bytes in raw transaction');
+  for (const o of vout) {
+    o.isConfidential = !o.isFee && o.confidentialAsset && o.confidentialValue
+      && o.confidentialNonce && o.hasSurjectionProof && o.hasRangeProof;
+  }
+  return { version, flags, locktime, vin, vout };
+}
+
+// Structural pre-signing gate over the raw Elements transaction:
+//   1. every registered participant input is present, and NO other wallet UTXO appears in vin;
+//   2. exactly one explicit fee output exists, and every non-fee output (including all participant
+//      mix and change scripts) carries genuine Elements confidential commitments and proofs;
+//   3. the assembled transaction meets the minimum participant / mix-output anonymity floor.
+export function verifyRoundTransaction({
+  txHex,
+  inputs,
+  walletOutpoints = null,
+  mixScripts = null,
+  changeScript = null,
+  minParticipants = DEFAULT_MIN_PARTICIPANTS,
+  k = null,
+  change = null,
+  coordFee = 0n,
+}) {
+  if (!Number.isInteger(minParticipants) || minParticipants < 2) {
+    throw new Error('minParticipants must be an integer >= 2');
+  }
+  if (!Array.isArray(inputs) || inputs.length < 1) {
+    throw new Error('at least one expected participant input is required');
+  }
+  const tx = inspectRoundTx(txHex);
+
+  const expected = new Set();
+  for (const i of inputs) {
+    const txid = String(i.txid || '').toLowerCase(), vout = Number(i.vout);
+    if (!/^[0-9a-f]{64}$/.test(txid) || !Number.isInteger(vout) || vout < 0) {
+      throw new Error('malformed expected participant outpoint');
+    }
+    const key = `${txid}:${vout}`;
+    if (expected.has(key)) throw new Error('duplicate expected participant input ' + key);
+    expected.add(key);
+  }
+  const owned = new Set();
+  if (walletOutpoints) {
+    for (const item of walletOutpoints) {
+      const key = typeof item === 'string'
+        ? item.toLowerCase()
+        : `${String(item.txid || '').toLowerCase()}:${Number(item.vout)}`;
+      owned.add(key);
+    }
+  }
+  const seenVin = new Set();
+  let matchedInputs = 0;
+  for (const v of tx.vin) {
+    const key = `${v.txid}:${v.vout}`;
+    if (seenVin.has(key)) throw new Error('round transaction contains duplicate input ' + key);
+    seenVin.add(key);
+    if (expected.has(key)) {
+      matchedInputs++;
+    } else if (owned.has(key)) {
+      throw new Error(`round transaction spends an unregistered wallet input (${key}); refusing to sign`);
+    }
+  }
+  if (matchedInputs !== expected.size) {
+    throw new Error('round transaction is missing a registered participant input; refusing to sign');
+  }
+
+  const feeOuts = tx.vout.filter((o) => o.isFee);
+  if (feeOuts.length !== 1) {
+    throw new Error(`round transaction must have exactly 1 explicit fee output, found ${feeOuts.length}; refusing to sign`);
+  }
+  const nonFeeOuts = tx.vout.filter((o) => !o.isFee);
+  for (const o of nonFeeOuts) {
+    if (!o.isConfidential) {
+      throw new Error(`round transaction output ${o.index} is not confidentially blinded; refusing to sign`);
+    }
+  }
+
+  const normChange = changeScript ? String(changeScript).toLowerCase() : null;
+  if (mixScripts) {
+    const confByScript = new Map();
+    for (const o of nonFeeOuts) {
+      confByScript.set(o.scriptPubKey, (confByScript.get(o.scriptPubKey) || 0) + 1);
+    }
+    const wanted = new Set();
+    for (const s of mixScripts) {
+      const norm = String(s).toLowerCase();
+      if (wanted.has(norm)) throw new Error('duplicate participant mix script');
+      wanted.add(norm);
+      const count = confByScript.get(norm) || 0;
+      if (count !== 1) {
+        throw new Error('a participant mix output is missing or duplicated in raw transaction; refusing to sign');
+      }
+    }
+    if (normChange) {
+      if (wanted.has(normChange)) throw new Error('change script collides with a mix script; refusing to sign');
+      const count = confByScript.get(normChange) || 0;
+      if (count !== 1) {
+        throw new Error('participant change output is missing or duplicated in raw transaction; refusing to sign');
+      }
+    }
+  }
+
+  const ownMixCount = mixScripts ? mixScripts.length : (Number.isInteger(k) && k >= 1 ? k : 1);
+  if (tx.vin.length < expected.size + minParticipants) {
+    throw new Error(`round transaction has too few inputs (${tx.vin.length}) for ${minParticipants} participants; refusing to sign`);
+  }
+  // Account for non-mix confidential outputs that the coordinator always creates:
+  //   +1 for the coordinator's fee-asset change output (`feeUtxo.atoms > feeAtoms` always),
+  //   +1 for the lane's coordination-fee collection output whenever `coordFee > 0`,
+  // plus our own change output when `changeScript` is not yet resolved (`change > 0` in `runRound`).
+  const coordOverheadOutputs = 1 + (BigInt(coordFee ?? 0) > 0n ? 1 : 0);
+  const unscriptedOwnChange = (!normChange && change !== null && change !== undefined && BigInt(change) > 0n) ? 1 : 0;
+  const nonChangeConfidentialScripts = new Set();
+  for (const o of nonFeeOuts) {
+    if (normChange && o.scriptPubKey === normChange) continue;
+    nonChangeConfidentialScripts.add(o.scriptPubKey);
+  }
+  const minNonChangeConfidentialOutputs = ownMixCount + (minParticipants - 1) + coordOverheadOutputs + unscriptedOwnChange;
+  if (nonChangeConfidentialScripts.size < minNonChangeConfidentialOutputs) {
+    throw new Error(
+      `round transaction has only ${nonChangeConfidentialScripts.size} distinct non-change confidential output(s); `
+      + `need at least ${minNonChangeConfidentialOutputs} for ${minParticipants} participants; refusing to sign`,
+    );
+  }
+
+  return tx;
 }
 
 // Order is metadata. Presenting credentials in the order they were issued would tell the

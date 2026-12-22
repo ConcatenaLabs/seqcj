@@ -83,15 +83,59 @@ export function bigToBytes(x, len) {
 }
 export const toHex = (b) => [...b].map((v) => v.toString(16).padStart(2, '0')).join('');
 export function fromHex(h) {
-  const s = String(h || '').replace(/^0x/, '');
+  if (typeof h !== 'string') throw new Error('bad hex');
+  const s = h.startsWith('0x') || h.startsWith('0X') ? h.slice(2) : h;
   if (s.length % 2) throw new Error('odd-length hex');
+  if (!/^[0-9a-f]*$/i.test(s)) throw new Error('bad hex');
   const out = new Uint8Array(s.length / 2);
   for (let i = 0; i < out.length; i++) {
-    const b = parseInt(s.slice(i * 2, i * 2 + 2), 16);
-    if (Number.isNaN(b)) throw new Error('bad hex');
-    out[i] = b;
+    out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
+}
+
+function parsePublicKey(pub) {
+  if (!pub || typeof pub.n !== 'string' || typeof pub.e !== 'string') {
+    throw new Error('malformed blind public key');
+  }
+  if (!pub.n.length || pub.n.length % 2 || !/^[0-9a-f]+$/i.test(pub.n)) {
+    throw new Error('malformed blind modulus');
+  }
+  if (!pub.e.length || pub.e.length % 2 || !/^[0-9a-f]+$/i.test(pub.e)) {
+    throw new Error('malformed blind exponent');
+  }
+  const nBytes = fromHex(pub.n);
+  const eBytes = fromHex(pub.e);
+  if (nBytes.length < 2 || nBytes[0] === 0 || (nBytes[nBytes.length - 1] & 1) === 0) {
+    throw new Error('invalid blind modulus');
+  }
+  if (eBytes.length < 1 || eBytes[0] === 0) {
+    throw new Error('invalid blind exponent');
+  }
+  const n = bytesToBig(nBytes);
+  const e = bytesToBig(eBytes);
+  if (e < 3n || (e & 1n) === 0n || e >= n) {
+    throw new Error('invalid blind exponent');
+  }
+  const leadBits = 32 - Math.clz32(nBytes[0]);
+  const bitLength = (nBytes.length - 1) * 8 + leadBits;
+  const topMask = (1 << leadBits) - 1;
+  return { n, e, klen: nBytes.length, bitLength, topMask };
+}
+
+// Validate a coordinator-supplied RSA blind-signing public key against participant policy.
+export function validateBlindKey(pub, { minBits = 2048, maxBits = 8192 } = {}) {
+  const parsed = parsePublicKey(pub);
+  if (parsed.bitLength < minBits) {
+    throw new Error(`blind key modulus is ${parsed.bitLength} bits; need at least ${minBits}`);
+  }
+  if (parsed.bitLength > maxBits) {
+    throw new Error(`blind key modulus is ${parsed.bitLength} bits; exceeds ${maxBits}`);
+  }
+  if (parsed.e < 65537n || (parsed.e & 1n) === 0n || parsed.e > 0xffffffffffffffffn) {
+    throw new Error('blind key public exponent is out of range');
+  }
+  return { n: parsed.n, e: parsed.e, klen: parsed.klen, bitLength: parsed.bitLength };
 }
 
 async function sha256(bytes) {
@@ -166,18 +210,18 @@ export const randomNonce = randomBytes32;
 export async function blind(pub, nonce = null) {
   const wc = await webcrypto();
   if (!nonce) nonce = await randomBytes32();
-  const n = BigInt('0x' + pub.n), e = BigInt('0x' + pub.e);
-  const klen = fromHex(pub.n).length;
+  const { n, e, klen, topMask } = parsePublicKey(pub);
   const m = await fdh(nonce, klen);
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (let attempt = 0; attempt < 128; attempt++) {
     const rb = new Uint8Array(klen);
     wc.getRandomValues(rb);
-    rb[0] &= 0x7f;                       // keep r < n without a rejection loop biased at the top
-    const r = bytesToBig(rb) % n;
-    if (r < 2n) continue;
+    rb[0] &= topMask;                      // mask only unused bits above the MSB of n
+    const r = bytesToBig(rb);
+    if (r < 2n || r >= n) continue;        // uniform rejection sampling over [2, n - 1]
     let rinv;
     try { rinv = modInv(r, n); } catch { continue; }
     const blinded = (m * modPow(r, e, n)) % n;
+    if (blinded <= 1n) continue;
     return { nonce, factor: rinv, blinded: toHex(bigToBytes(blinded, klen)), klen };
   }
   throw new Error('could not draw a usable blinding factor');
@@ -187,9 +231,12 @@ export async function blind(pub, nonce = null) {
 // coordinator that returns garbage here must be caught NOW, while the failure is still merely a
 // failed registration rather than an output we cannot claim later.
 export async function unblind(pub, blindedSigHex, kept) {
-  const n = BigInt('0x' + pub.n), e = BigInt('0x' + pub.e);
-  const klen = fromHex(pub.n).length;
+  const { n, e, klen } = parsePublicKey(pub);
+  if (typeof blindedSigHex !== 'string' || blindedSigHex.length !== klen * 2 || !/^[0-9a-f]+$/i.test(blindedSigHex)) {
+    throw new Error('coordinator returned an invalid blind signature');
+  }
   const sb = bytesToBig(fromHex(blindedSigHex));
+  if (sb <= 1n || sb >= n) throw new Error('coordinator returned an invalid blind signature');
   const s = (sb * kept.factor) % n;
   const m = await fdh(kept.nonce, klen);
   if (modPow(s, e, n) !== m) throw new Error('coordinator returned an invalid blind signature');
@@ -199,8 +246,11 @@ export async function unblind(pub, blindedSigHex, kept) {
 // ---- verification (both sides) ---------------------------------------------
 export async function verify(pub, credential) {
   try {
-    const n = BigInt('0x' + pub.n), e = BigInt('0x' + pub.e);
-    const klen = fromHex(pub.n).length;
+    if (!credential || typeof credential.sig !== 'string' || typeof credential.nonce !== 'string') return false;
+    if (!pub || typeof pub.n !== 'string' || pub.n.length === 0 || pub.n.length % 2) return false;
+    if (credential.sig.length !== pub.n.length || !/^[0-9a-f]+$/i.test(credential.sig)) return false;
+    if (credential.nonce.length !== 64 || !/^[0-9a-f]+$/i.test(credential.nonce)) return false;
+    const { n, e, klen } = parsePublicKey(pub);
     const s = bytesToBig(fromHex(credential.sig));
     if (s <= 1n || s >= n) return false;
     const m = await fdh(fromHex(credential.nonce), klen);

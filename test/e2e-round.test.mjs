@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startNode, setupChain, makeParticipant, mine, findDaemon, GASSET, wifToPrivateKey } from './regtest.mjs';
 import { runRound } from '../client.mjs';
+import { makeLiveParticipantHooks } from '../tools/live-participant.mjs';
 
 const DAEMON = findDaemon();
 
@@ -130,8 +131,22 @@ test('three participants mix an asset into one confidential CoinJoin', { skip: D
   await new Promise((r) => setTimeout(r, 1500));           // first tick opens a round
 
   const base = `http://127.0.0.1:${port}`;
-  const results = await Promise.all(parts.map((p) =>
-    runRound({ hooks: makeHooks(node.rpc, p.name, base, asset), assetId: asset })));
+  // Drive two participants via the test harness and the third via `tools/live-participant.mjs` so
+  // the headless CLI's full input-set, commitment, and unblinding gates are proven against a real node.
+  const results = await Promise.all(parts.map((p, idx) => {
+    if (idx === 2) {
+      const baseHooks = makeHooks(node.rpc, p.name, base, asset);
+      const liveHooks = makeLiveParticipantHooks({
+        rpc: (m, params = [], w) => node.rpc(m, params, w === undefined ? p.name : w),
+        fetchJson: baseHooks.fetchJson,
+        onStatus: baseHooks.onStatus,
+        log: null,
+      });
+      liveHooks.sleep = baseHooks.sleep;
+      return runRound({ hooks: liveHooks, assetId: asset });
+    }
+    return runRound({ hooks: makeHooks(node.rpc, p.name, base, asset), assetId: asset });
+  }));
 
   // ---- one transaction, and it is the same one for everybody ----------------
   const txid = results[0].txid;

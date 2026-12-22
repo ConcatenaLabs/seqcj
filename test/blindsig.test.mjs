@@ -3,7 +3,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { newRoundKey, signBlinded } from '../rsakey.mjs';
-import { blind, unblind, verify, fdh, mgf1, modPow, modInv, fromHex, toHex, bytesToBig } from '../blindsig.mjs';
+import {
+  blind, unblind, verify, validateBlindKey,
+  fdh, mgf1, modPow, modInv, fromHex, toHex, bytesToBig,
+} from '../blindsig.mjs';
 
 const KEY = newRoundKey(2048);
 
@@ -66,4 +69,65 @@ test('arithmetic helpers agree with the reference implementation', () => {
   assert.throws(() => modInv(4n, 8n), /not invertible/);
   assert.equal(bytesToBig(fromHex('0102')), 258n);
   assert.equal(toHex(fromHex('00ff10')), '00ff10');
+  assert.throws(() => fromHex('01 2'), /bad hex/);
+});
+
+test('blinding factors span the full [2, n - 1] domain without clearing the top bit', async () => {
+  // Construct a 2048-bit odd modulus near 2^2048 - 1 so [2^2047, n - 1] has ~50% mass, and check
+  // that recovered blinding factors r = factor^-1 mod n land on BOTH sides of 2^2047.
+  const fullMod = (1n << 2048n) - 159n;
+  const syntheticPub = { n: fullMod.toString(16), e: '010001' };
+  const half = 1n << 2047n;
+  let belowHalf = 0, atOrAboveHalf = 0;
+  for (let i = 0; i < 80; i++) {
+    const kept = await blind(syntheticPub);
+    const r = modInv(kept.factor, fullMod);
+    assert.ok(r >= 2n && r < fullMod, 'r must lie in [2, n - 1]');
+    assert.equal((r * kept.factor) % fullMod, 1n);
+    if (r < half) belowHalf++;
+    else atOrAboveHalf++;
+  }
+  assert.ok(belowHalf > 10, `expected samples below 2^2047, got ${belowHalf}`);
+  assert.ok(atOrAboveHalf > 10, `expected samples >= 2^2047 (no MSB truncation), got ${atOrAboveHalf}`);
+});
+
+test('validateBlindKey enforces modulus bit-length and odd RSA public exponent bounds', () => {
+  const ok = validateBlindKey(KEY.pub);
+  assert.equal(ok.bitLength, 2048);
+  assert.equal(ok.e, 65537n);
+
+  const small = newRoundKey(1024);
+  assert.throws(() => validateBlindKey(small.pub), /1024 bits; need at least 2048/);
+  // Leading zero byte padding cannot spoof a 1024-bit modulus as 2048 bits
+  assert.throws(() => validateBlindKey({ n: '00'.repeat(128) + small.pub.n, e: '010001' }), /invalid blind modulus/);
+  // Even modulus
+  const evenN = KEY.pub.n.slice(0, -1) + '0';
+  assert.throws(() => validateBlindKey({ n: evenN, e: '010001' }), /invalid blind modulus/);
+  // Low or even public exponent
+  assert.throws(() => validateBlindKey({ n: KEY.pub.n, e: '03' }), /public exponent is out of range/);
+  assert.throws(() => validateBlindKey({ n: KEY.pub.n, e: '010002' }), /invalid blind exponent/);
+  // Oversized exponent (> 64 bits)
+  assert.throws(() => validateBlindKey({ n: KEY.pub.n, e: '01' + '00'.repeat(16) + '01' }), /public exponent is out of range/);
+});
+
+test('verify rejects oversized and malformed credential signatures before BigInt conversion', async () => {
+  const nonceHex = 'aa'.repeat(32);
+  // 2 MiB hex string: quadratic bytesToBig would stall for seconds if length were not checked first.
+  const hugeSig = 'ff'.repeat(1024 * 1024);
+  const t0 = performance.now();
+  const ok = await verify(KEY.pub, { nonce: nonceHex, sig: hugeSig });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(ok, false);
+  assert.ok(elapsedMs < 50, `oversized sig took ${elapsedMs.toFixed(1)}ms; expected instant length rejection`);
+
+  // Off-by-one byte lengths, 0x prefix, non-hex characters, and malformed nonces
+  assert.equal(await verify(KEY.pub, { nonce: nonceHex, sig: 'ab'.repeat(KEY.klen - 1) }), false);
+  assert.equal(await verify(KEY.pub, { nonce: nonceHex, sig: 'ab'.repeat(KEY.klen + 1) }), false);
+  assert.equal(await verify(KEY.pub, { nonce: nonceHex, sig: '0x' + 'ab'.repeat(KEY.klen - 1) }), false);
+  assert.equal(await verify(KEY.pub, { nonce: nonceHex, sig: 'zz'.repeat(KEY.klen) }), false);
+  assert.equal(await verify(KEY.pub, { nonce: 'aa'.repeat(31), sig: 'ab'.repeat(KEY.klen) }), false);
+
+  const kept = await blind(KEY.pub);
+  await assert.rejects(() => unblind(KEY.pub, hugeSig, kept), /invalid blind signature/);
+  await assert.rejects(() => unblind(KEY.pub, '00'.repeat(KEY.klen), kept), /invalid blind signature/);
 });

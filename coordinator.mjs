@@ -76,6 +76,7 @@ let CFG = null;
 let seqrpc = null;
 let ROUNDS = new Map();          // round_id -> round (in memory: a round holds no funds, so a
                                  // restart just aborts what was in flight; nothing is at risk)
+let PENDING_OUTPOINTS = new Set(); // synchronously reserved outpoints while registerInput awaits RPCs
 let STATE = { bans: {}, history: [] };
 let saveState = () => {};
 
@@ -167,7 +168,10 @@ function makeRound(cfg) {
       key: newRoundKey(cfg.round.key_bits || 2048),
     })),
     registrations: new Map(),      // registration_id -> { inputs, k, lane, change, signed, tx }
+    pendingRegistrations: 0,
     spentNonces: new Set(),
+    pendingNonces: new Set(),
+    pendingAddresses: new Set(),
     outputs: [],                   // { address, atoms, asset } — anonymous, registered in phase 2
     credentialsIssued: 0,
     tx: null,                      // { hex, txid } once published
@@ -230,7 +234,9 @@ export function registrationBalance({ inputSum, k, denom, coordFee }) {
 // ---- input registration -----------------------------------------------------
 async function registerInput(r, cfg, body) {
   if (r.phase !== 'input') throw new Error('round is no longer accepting inputs');
-  if (r.registrations.size >= cfg.round.max_participants) throw new Error('round is full');
+  if (r.registrations.size + (r.pendingRegistrations || 0) >= cfg.round.max_participants) {
+    throw new Error('round is full');
+  }
   const laneIndex = Number(body.lane ?? 0);
   const lane = r.lanes[laneIndex];
   if (!lane) throw new Error('unknown lane');
@@ -241,66 +247,98 @@ async function registerInput(r, cfg, body) {
   const k = Array.isArray(body.credentials) ? body.credentials.length : 0;
   if (k < 1 || k > cfg.round.max_credentials) throw new Error('between 1 and ' + cfg.round.max_credentials + ' credentials, please');
 
-  // Resolve and check every coin against the chain, not against what the client said about it.
-  let sum = 0n;
-  const resolved = [];
+  // Synchronously validate and claim all outpoints + participant slot BEFORE yielding on any RPC.
+  const normalizedInputs = [];
   const seen = new Set();
   for (const i of inputs) {
-    const txid = String(i.txid || ''), vout = Number(i.vout);
-    if (!/^[0-9a-f]{64}$/i.test(txid) || !Number.isInteger(vout) || vout < 0) throw new Error('malformed outpoint');
+    const rawTxid = String(i.txid || ''), vout = Number(i.vout);
+    if (!/^[0-9a-f]{64}$/i.test(rawTxid) || !Number.isInteger(vout) || vout < 0) {
+      throw new Error('malformed outpoint');
+    }
+    const txid = rawTxid.toLowerCase();
     const key = txid + ':' + vout;
     if (seen.has(key)) throw new Error('duplicate input ' + key);
     seen.add(key);
     if (isBanned(key)) throw new Error('input ' + key + ' is temporarily excluded (it stalled a previous round)');
     if (outpointInUse(key)) throw new Error('input ' + key + ' is already registered in a round');
-    const utxo = await seqrpc('gettxout', [txid, vout, true]);
-    if (!utxo) throw new Error('input ' + key + ' is unknown or already spent');
-    // CONFIDENTIAL INPUTS ARE REFUSED. Blinding the round requires the blinding factors of every
-    // input, so accepting a confidential coin would mean asking its owner to hand its blinders to
-    // the coordinator — which would let the coordinator (and anyone it told) unblind that coin's
-    // whole history. Sequentia is transparent by default, so this costs a user nothing: they spend
-    // an ordinary tb1 coin in and receive a confidential one out. That direction is the point.
-    if (utxo.value === undefined || utxo.value === null || !utxo.asset) {
-      throw new Error('input ' + key + ' is confidential; register transparent coins (its blinders would have to be revealed)');
+    normalizedInputs.push({ rawTxid, txid, vout, key, pubkey: i.pubkey, sig: i.sig });
+  }
+  for (const key of seen) PENDING_OUTPOINTS.add(key);
+  r.pendingRegistrations = (r.pendingRegistrations || 0) + 1;
+
+  let reservedChangeAddress = null;
+  try {
+    // Resolve and check every coin against the chain, not against what the client said about it.
+    let sum = 0n;
+    const resolved = [];
+    for (const i of normalizedInputs) {
+      const { txid, vout, key } = i;
+      const utxo = await seqrpc('gettxout', [txid, vout, true]);
+      if (!utxo) throw new Error('input ' + key + ' is unknown or already spent');
+      // CONFIDENTIAL INPUTS ARE REFUSED. Blinding the round requires the blinding factors of every
+      // input, so accepting a confidential coin would mean asking its owner to hand its blinders to
+      // the coordinator — which would let the coordinator (and anyone it told) unblind that coin's
+      // whole history. Sequentia is transparent by default, so this costs a user nothing: they spend
+      // an ordinary tb1 coin in and receive a confidential one out. That direction is the point.
+      if (utxo.value === undefined || utxo.value === null || !utxo.asset) {
+        throw new Error('input ' + key + ' is confidential; register transparent coins (its blinders would have to be revealed)');
+      }
+      if (utxo.asset !== lane.asset) throw new Error('input ' + key + ' is not the asset of this lane');
+      if ((utxo.confirmations ?? 0) < (cfg.round.min_conf ?? 1)) throw new Error('input ' + key + ' needs ' + (cfg.round.min_conf ?? 1) + ' confirmation(s)');
+      verifyOwnership(r.id, { txid: i.rawTxid, vout, scriptPubKey: utxo.scriptPubKey?.hex }, i.pubkey, i.sig);
+      const atoms = parse8(utxo.value);
+      sum += atoms;
+      resolved.push({ txid, vout, atoms, asset: utxo.asset, script: String(utxo.scriptPubKey?.hex || '').toLowerCase() });
     }
-    if (utxo.asset !== lane.asset) throw new Error('input ' + key + ' is not the asset of this lane');
-    if ((utxo.confirmations ?? 0) < (cfg.round.min_conf ?? 1)) throw new Error('input ' + key + ' needs ' + (cfg.round.min_conf ?? 1) + ' confirmation(s)');
-    verifyOwnership(r.id, { txid, vout, scriptPubKey: utxo.scriptPubKey?.hex }, i.pubkey, i.sig);
-    sum += parse8(utxo.value);
-    resolved.push({ txid, vout, atoms: parse8(utxo.value), asset: utxo.asset, script: utxo.scriptPubKey?.hex });
-  }
 
-  const change = registrationBalance({ inputSum: sum, k, denom: lane.denom, coordFee: lane.coord_fee });
-  let changeOut = null;
-  if (change > 0n) {
-    if (!body.change_address) throw new Error('this registration leaves change of ' + change + ' atoms and needs a change address');
-    await requireConfidentialAddress(body.change_address);
-    // Change is blinded like everything else. The coordinator knows it is yours; the chain does not,
-    // which is the half that matters — on Bitcoin this output is what unwinds the mix.
-    changeOut = { address: String(body.change_address), atoms: change, asset: lane.asset };
-  } else if (body.change_address) {
-    throw new Error('registration is exact; no change address should be given');
-  }
+    const change = registrationBalance({ inputSum: sum, k, denom: lane.denom, coordFee: lane.coord_fee });
+    let changeOut = null;
+    if (change > 0n) {
+      if (!body.change_address) throw new Error('this registration leaves change of ' + change + ' atoms and needs a change address');
+      const changeAddr = String(body.change_address);
+      if (r.outputs.some((o) => o.address === changeAddr) || r.pendingAddresses.has(changeAddr)) {
+        throw new Error('that address is already an output of this round');
+      }
+      r.pendingAddresses.add(changeAddr);
+      reservedChangeAddress = changeAddr;
+      await requireConfidentialAddress(changeAddr);
+      // Change is blinded like everything else. The coordinator knows it is yours; the chain does not,
+      // which is the half that matters — on Bitcoin this output is what unwinds the mix.
+      changeOut = { address: changeAddr, atoms: change, asset: lane.asset };
+    } else if (body.change_address) {
+      throw new Error('registration is exact; no change address should be given');
+    }
 
-  const blind_sigs = body.credentials.map((c) => signBlinded(lane.key, c));
-  const regid = rid();
-  r.registrations.set(regid, {
-    lane: laneIndex, inputs: resolved, k, change: changeOut,
-    signed: null, registered: nowMs(),
-  });
-  r.credentialsIssued += k;
-  if (changeOut) r.outputs.push({ ...changeOut, kind: 'change' });
-  log(`round ${r.id}: +${resolved.length} input(s) in lane ${lane.label}, ${k} credential(s), change ${change}`);
-  // The clock starts when the round becomes viable, not when it opened. On a quiet coordinator a
-  // fixed countdown means every round expires empty and whoever arrives alone always misses; worse,
-  // it means arriving ten seconds after a round opened costs a full cycle of waiting. Now the first
-  // participant simply waits, and the timer starts the moment a second one makes a mix possible.
-  if (r.registrations.size === cfg.round.min_participants) {
-    r.deadline = nowMs() + cfg.round.input_ms;
-    log(`round ${r.id}: viable with ${r.registrations.size} participants — closing registration in ${Math.round(cfg.round.input_ms / 1000)}s`);
+    if (r.phase !== 'input') throw new Error('round is no longer accepting inputs');
+    if (r.registrations.size >= cfg.round.max_participants) throw new Error('round is full');
+    if (changeOut && r.outputs.some((o) => o.address === changeOut.address)) {
+      throw new Error('that address is already an output of this round');
+    }
+
+    const blind_sigs = body.credentials.map((c) => signBlinded(lane.key, c));
+    const regid = rid();
+    r.registrations.set(regid, {
+      lane: laneIndex, inputs: resolved, k, change: changeOut,
+      signed: null, signing: false, registered: nowMs(),
+    });
+    r.credentialsIssued += k;
+    if (changeOut) r.outputs.push({ ...changeOut, kind: 'change' });
+    log(`round ${r.id}: +${resolved.length} input(s) in lane ${lane.label}, ${k} credential(s), change ${change}`);
+    // The clock starts when the round becomes viable, not when it opened. On a quiet coordinator a
+    // fixed countdown means every round expires empty and whoever arrives alone always misses; worse,
+    // it means arriving ten seconds after a round opened costs a full cycle of waiting. Now the first
+    // participant simply waits, and the timer starts the moment a second one makes a mix possible.
+    if (r.registrations.size === cfg.round.min_participants) {
+      r.deadline = nowMs() + cfg.round.input_ms;
+      log(`round ${r.id}: viable with ${r.registrations.size} participants — closing registration in ${Math.round(cfg.round.input_ms / 1000)}s`);
+    }
+    if (r.registrations.size >= cfg.round.max_participants) r.deadline = Math.min(r.deadline, nowMs() + 2000);
+    return { registration_id: regid, blind_sigs, change_atoms: change.toString() };
+  } finally {
+    for (const key of seen) PENDING_OUTPOINTS.delete(key);
+    r.pendingRegistrations = Math.max(0, (r.pendingRegistrations || 1) - 1);
+    if (reservedChangeAddress !== null) r.pendingAddresses.delete(reservedChangeAddress);
   }
-  if (r.registrations.size >= cfg.round.max_participants) r.deadline = Math.min(r.deadline, nowMs() + 2000);
-  return { registration_id: regid, blind_sigs, change_atoms: change.toString() };
 }
 
 // ---- output registration ----------------------------------------------------
@@ -309,27 +347,46 @@ async function registerInput(r, cfg, body) {
 async function registerOutput(r, cfg, body) {
   if (r.phase !== 'output') throw new Error('round is not accepting outputs');
   const cred = body.credential || {};
-  if (!/^[0-9a-f]{64}$/i.test(String(cred.nonce || ''))) throw new Error('malformed credential');
-  if (r.spentNonces.has(cred.nonce.toLowerCase())) throw new Error('credential already spent');
+  const nonce = String(cred.nonce || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(nonce)) throw new Error('malformed credential');
+  // Claim the credential nonce synchronously BEFORE any await so concurrent requests cannot
+  // double-redeem one blind signature; roll back cleanly in `finally` if verification fails.
+  if (r.spentNonces.has(nonce) || r.pendingNonces.has(nonce)) throw new Error('credential already spent');
+  r.pendingNonces.add(nonce);
 
-  // Which lane a credential belongs to is decided by WHICH KEY VERIFIES IT, never by what the caller
-  // says. That is the whole point of a per-lane key.
-  let laneIndex = -1;
-  for (let i = 0; i < r.lanes.length; i++) {
-    if (await verifyCredential(r.lanes[i].key.pub, cred)) { laneIndex = i; break; }
+  let reservedAddress = null;
+  try {
+    // Which lane a credential belongs to is decided by WHICH KEY VERIFIES IT, never by what the caller
+    // says. That is the whole point of a per-lane key.
+    let laneIndex = -1;
+    for (let i = 0; i < r.lanes.length; i++) {
+      if (await verifyCredential(r.lanes[i].key.pub, cred)) { laneIndex = i; break; }
+    }
+    if (laneIndex < 0) throw new Error('credential is not one this round issued');
+    const lane = r.lanes[laneIndex];
+
+    const address = String(body.address || '');
+    if (r.outputs.some((o) => o.address === address) || r.pendingAddresses.has(address)) {
+      throw new Error('that address is already an output of this round');
+    }
+    r.pendingAddresses.add(address);
+    reservedAddress = address;
+    await requireConfidentialAddress(address);
+
+    if (r.phase !== 'output') throw new Error('round is not accepting outputs');
+    if (r.spentNonces.has(nonce)) throw new Error('credential already spent');
+    if (r.spentNonces.size >= r.credentialsIssued) throw new Error('all credentials for this round are already redeemed');
+    if (r.outputs.some((o) => o.address === address)) throw new Error('that address is already an output of this round');
+
+    r.spentNonces.add(nonce);
+    r.outputs.push({ address, atoms: lane.denom, asset: lane.asset, kind: 'mix' });
+    log(`round ${r.id}: +1 mix output in lane ${lane.label} (${r.spentNonces.size}/${r.credentialsIssued})`);
+    if (r.spentNonces.size >= r.credentialsIssued) r.deadline = Math.min(r.deadline, nowMs() + 1500);
+    return { ok: true, registered: r.spentNonces.size, expected: r.credentialsIssued };
+  } finally {
+    r.pendingNonces.delete(nonce);
+    if (reservedAddress !== null) r.pendingAddresses.delete(reservedAddress);
   }
-  if (laneIndex < 0) throw new Error('credential is not one this round issued');
-  const lane = r.lanes[laneIndex];
-
-  const address = String(body.address || '');
-  await requireConfidentialAddress(address);
-  if (r.outputs.some((o) => o.address === address)) throw new Error('that address is already an output of this round');
-
-  r.spentNonces.add(cred.nonce.toLowerCase());
-  r.outputs.push({ address, atoms: lane.denom, asset: lane.asset, kind: 'mix' });
-  log(`round ${r.id}: +1 mix output in lane ${lane.label} (${r.spentNonces.size}/${r.credentialsIssued})`);
-  if (r.spentNonces.size >= r.credentialsIssued) r.deadline = Math.min(r.deadline, nowMs() + 1500);
-  return { ok: true, registered: r.spentNonces.size, expected: r.credentialsIssued };
 }
 
 // A mix output MUST be confidential — an explicit one would publish the denomination and hand the
@@ -393,8 +450,9 @@ async function buildRoundTx(r, cfg) {
   // Every credential must have been redeemed. An unredeemed one has no output to pay, and the
   // coordinator cannot know whose it was (that is the design working), so the only safe move is to
   // abort the round: nothing was broadcast, nobody lost anything, everyone re-registers.
-  if (r.spentNonces.size !== r.credentialsIssued) {
-    throw new Error(`only ${r.spentNonces.size} of ${r.credentialsIssued} credentials were redeemed`);
+  const mixOutputs = r.outputs.filter((o) => o.kind === 'mix').length;
+  if (r.spentNonces.size !== r.credentialsIssued || mixOutputs !== r.credentialsIssued) {
+    throw new Error(`only ${Math.min(r.spentNonces.size, mixOutputs)} of ${r.credentialsIssued} credentials were redeemed`);
   }
   const regs = [...r.registrations.values()];
   if (regs.length < cfg.round.min_participants) {
@@ -452,12 +510,235 @@ async function buildRoundTx(r, cfg) {
   if (blindedCount !== decoded.vout.length - 1) {
     throw new Error(`assembly produced ${decoded.vout.length - 1 - blindedCount} unblinded non-fee output(s); refusing to publish`);
   }
-  r.tx = { hex: blinded, txid: decoded.txid, vsize: decoded.vsize, inputs: ins, outputs: outs };
+  const parsed = parseElementsTxForSighash(blinded);
+  r.tx = { hex: blinded, txid: decoded.txid, vsize: decoded.vsize, inputs: ins, outputs: outs, parsed };
   log(`round ${r.id}: built ${decoded.txid} — ${decoded.vin.length} in, ${decoded.vout.length} out, ${decoded.vsize} vB`);
   return r.tx;
 }
 
-// ---- signature collection + broadcast ---------------------------------------
+// ---- witness verification + signature collection + broadcast ---------------
+const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+const sha256Buf = (buf) => createHash('sha256').update(buf).digest();
+const dsha256Buf = (buf) => sha256Buf(sha256Buf(buf));
+
+function parseStrictDerLowS(sigWithTypeHex) {
+  if (typeof sigWithTypeHex !== 'string' || sigWithTypeHex.length < 18 || sigWithTypeHex.length > 146
+    || sigWithTypeHex.length % 2 || !/^[0-9a-f]+$/i.test(sigWithTypeHex)) {
+    throw new Error('malformed witness signature encoding');
+  }
+  const full = Buffer.from(sigWithTypeHex, 'hex');
+  const hashType = full[full.length - 1];
+  if (hashType !== 0x01 && hashType !== 0x41) {
+    throw new Error('unsupported witness sighash flag');
+  }
+  const der = full.subarray(0, -1);
+  if (der[0] !== 0x30 || der[1] !== der.length - 2 || der[2] !== 0x02) {
+    throw new Error('non-canonical DER signature');
+  }
+  const rLen = der[3];
+  if (rLen < 1 || 4 + rLen >= der.length) throw new Error('non-canonical DER r length');
+  if ((der[4] & 0x80) !== 0 || (rLen > 1 && der[4] === 0x00 && (der[5] & 0x80) === 0)) {
+    throw new Error('non-canonical DER r integer');
+  }
+  const sPos = 4 + rLen;
+  if (der[sPos] !== 0x02) throw new Error('non-canonical DER s tag');
+  const sLen = der[sPos + 1];
+  if (sLen < 1 || sPos + 2 + sLen !== der.length) throw new Error('non-canonical DER s length');
+  if ((der[sPos + 2] & 0x80) !== 0 || (sLen > 1 && der[sPos + 2] === 0x00 && (der[sPos + 3] & 0x80) === 0)) {
+    throw new Error('non-canonical DER s integer');
+  }
+  const rVal = BigInt('0x' + der.subarray(4, 4 + rLen).toString('hex'));
+  const sVal = BigInt('0x' + der.subarray(sPos + 2, sPos + 2 + sLen).toString('hex'));
+  if (rVal < 1n || rVal >= SECP256K1_N) throw new Error('signature r out of range');
+  if (sVal < 1n || sVal > SECP256K1_HALF_N) throw new Error('non-canonical high-S signature');
+  return { der, hashType };
+}
+
+function parseElementsTxForSighash(rawTxHex) {
+  if (typeof rawTxHex !== 'string' || rawTxHex.length < 20 || rawTxHex.length % 2 || !/^[0-9a-f]+$/i.test(rawTxHex)) {
+    throw new Error('malformed raw transaction hex');
+  }
+  const buf = Buffer.from(rawTxHex, 'hex');
+  let off = 0;
+  const need = (n) => { if (off + n > buf.length) throw new Error('truncated raw transaction'); };
+  const readU8 = () => { need(1); return buf[off++]; };
+  const readU32 = () => { need(4); const v = buf.readUInt32LE(off); off += 4; return v; };
+  const readVarInt = () => {
+    const f = readU8();
+    if (f < 0xfd) return f;
+    if (f === 0xfd) { need(2); const v = buf.readUInt16LE(off); if (v < 0xfd) throw new Error('non-canonical varint'); off += 2; return v; }
+    if (f === 0xfe) { const v = readU32(); if (v < 0x10000) throw new Error('non-canonical varint'); return v; }
+    throw new Error('oversized varint');
+  };
+  const skipVarBytes = () => {
+    const start = off;
+    const len = readVarInt();
+    need(len);
+    off += len;
+    return buf.subarray(start, off);
+  };
+
+  need(5);
+  const version = buf.subarray(0, 4);
+  const flags = buf[4];
+  if (flags !== 0 && flags !== 1) throw new Error('unsupported Elements transaction flags');
+  off = 5;
+
+  const vinCount = readVarInt();
+  const vins = [];
+  for (let i = 0; i < vinCount; i++) {
+    need(36);
+    const prevout = buf.subarray(off, off + 36);
+    const txid = Buffer.from(buf.subarray(off, off + 32)).reverse().toString('hex');
+    const rawVout = buf.readUInt32LE(off + 32);
+    if ((rawVout & 0xc0000000) !== 0) throw new Error('unexpected issuance or peg-in flag');
+    off += 36;
+    skipVarBytes();
+    need(4);
+    const sequence = buf.subarray(off, off + 4);
+    off += 4;
+    vins.push({ key: `${txid}:${rawVout}`, prevout, sequence });
+  }
+
+  const voutCount = readVarInt();
+  const voutsStart = off;
+  for (let i = 0; i < voutCount; i++) {
+    const ap = readU8();
+    if (ap === 0x01 || ap === 0x0a || ap === 0x0b) { need(32); off += 32; }
+    else throw new Error('malformed output asset');
+    const vp = readU8();
+    if (vp === 0x01) { need(8); off += 8; }
+    else if (vp === 0x08 || vp === 0x09) { need(32); off += 32; }
+    else throw new Error('malformed output value');
+    const np = readU8();
+    if (np === 0x00) { /* null */ }
+    else if (np === 0x01 || np === 0x02 || np === 0x03) { need(32); off += 32; }
+    else throw new Error('malformed output nonce');
+    skipVarBytes();
+  }
+  const voutsRaw = buf.subarray(voutsStart, off);
+
+  need(4);
+  const locktime = buf.subarray(off, off + 4);
+  off += 4;
+
+  const outWitnesses = [];
+  if (flags === 1) {
+    for (let i = 0; i < vinCount; i++) {
+      skipVarBytes();
+      skipVarBytes();
+      const nStack = readVarInt();
+      for (let j = 0; j < nStack; j++) skipVarBytes();
+      const nPegin = readVarInt();
+      for (let j = 0; j < nPegin; j++) skipVarBytes();
+    }
+    for (let i = 0; i < voutCount; i++) {
+      const surjRaw = skipVarBytes();
+      const rpRaw = skipVarBytes();
+      outWitnesses.push({ surjRaw, rpRaw });
+    }
+  }
+  if (off !== buf.length) throw new Error('trailing bytes in raw transaction');
+
+  const hashPrevouts = dsha256Buf(Buffer.concat(vins.map((v) => v.prevout)));
+  const hashSequence = dsha256Buf(Buffer.concat(vins.map((v) => v.sequence)));
+  const hashIssuance = dsha256Buf(Buffer.alloc(vins.length, 0));
+  const hashOutputs = dsha256Buf(voutsRaw);
+  let hashRangeproofs = null;
+  const getHashRangeproofs = () => {
+    if (!hashRangeproofs) {
+      const chunks = [];
+      for (let i = 0; i < voutCount; i++) {
+        if (i < outWitnesses.length) chunks.push(outWitnesses[i].rpRaw, outWitnesses[i].surjRaw);
+        else chunks.push(Buffer.of(0, 0));
+      }
+      hashRangeproofs = dsha256Buf(Buffer.concat(chunks));
+    }
+    return hashRangeproofs;
+  };
+
+  return {
+    vins,
+    sighashFirstSha(inputIndex, pkh20Buf, atoms, hashType) {
+      const vin = vins[inputIndex];
+      const scriptCode = Buffer.concat([Buffer.from('1976a914', 'hex'), pkh20Buf, Buffer.from('88ac', 'hex')]);
+      const amountBuf = Buffer.alloc(9);
+      amountBuf[0] = 0x01;
+      amountBuf.writeBigUInt64BE(BigInt(atoms), 1);
+      const hashTypeBuf = Buffer.alloc(4);
+      hashTypeBuf.writeUInt32LE(hashType, 0);
+      const parts = [
+        version, hashPrevouts, hashSequence, hashIssuance,
+        vin.prevout, scriptCode, amountBuf, vin.sequence, hashOutputs,
+      ];
+      if ((hashType & 0x40) !== 0) parts.push(getHashRangeproofs());
+      parts.push(locktime, hashTypeBuf);
+      return sha256Buf(Buffer.concat(parts));
+    },
+  };
+}
+
+// Verify every P2WPKH input witness submitted for registration `g` against Elements SegWit v0
+// BIP143 sighash over `roundTx` (either pre-parsed sighash state or raw hex), rejecting dummy
+// witnesses, high-S/non-DER signatures, non-empty scriptSigs, and any witness attached to an
+// input outside `g.inputs`.
+export function verifyRegistrationWitness(roundTx, decoded, g) {
+  const parsed = (roundTx && typeof roundTx === 'object' && typeof roundTx.sighashFirstSha === 'function')
+    ? roundTx
+    : parseElementsTxForSighash(roundTx);
+  if (!Array.isArray(decoded?.vin) || decoded.vin.length !== parsed.vins.length) {
+    throw new Error('transaction input count mismatch');
+  }
+  const byKey = new Map();
+  for (const inp of g.inputs) {
+    byKey.set(`${String(inp.txid).toLowerCase()}:${Number(inp.vout)}`, inp);
+  }
+  let verified = 0;
+  for (let idx = 0; idx < parsed.vins.length; idx++) {
+    const dv = decoded.vin[idx];
+    const key = `${String(dv?.txid || '').toLowerCase()}:${Number(dv?.vout)}`;
+    if (key !== parsed.vins[idx].key) throw new Error('transaction input order mismatch');
+    if (dv?.scriptSig?.hex) throw new Error(`unexpected scriptSig on input ${key}`);
+    const wit = Array.isArray(dv?.txinwitness) ? dv.txinwitness : [];
+    const regInput = byKey.get(key);
+    if (!regInput) {
+      if (wit.length > 0) throw new Error(`submission carries witness data for another input (${key})`);
+      continue;
+    }
+    if (wit.length !== 2) {
+      throw new Error(`invalid P2WPKH witness stack on input ${key}`);
+    }
+    const [sigHex, pubHex] = wit;
+    if (typeof pubHex !== 'string' || pubHex.length !== 66 || !/^[0-9a-f]+$/i.test(pubHex)) {
+      throw new Error(`invalid witness pubkey on input ${key}`);
+    }
+    const pub = Buffer.from(pubHex, 'hex');
+    if (pub[0] !== 0x02 && pub[0] !== 0x03) throw new Error(`uncompressed witness pubkey on input ${key}`);
+    const spk = Buffer.from(String(regInput.script || ''), 'hex');
+    if (spk.length !== 22 || spk[0] !== 0x00 || spk[1] !== 0x14 || !hash160(pub).equals(spk.subarray(2))) {
+      throw new Error(`witness pubkey does not match input script on ${key}`);
+    }
+    const { der, hashType } = parseStrictDerLowS(sigHex);
+    const pubKeyObj = createPublicKey({ key: Buffer.concat([SPKI_SECP256K1, pub]), format: 'der', type: 'spki' });
+    const firstSha = parsed.sighashFirstSha(idx, spk.subarray(2), regInput.atoms, hashType);
+    if (!cryptoVerify('sha256', firstSha, pubKeyObj, der)) {
+      throw new Error(`witness signature failed verification on input ${key}`);
+    }
+    verified++;
+  }
+  if (verified !== byKey.size) {
+    throw new Error(`expected ${byKey.size} signed input(s), verified ${verified}`);
+  }
+  return true;
+}
+
+function banInputs(inputs, cfg) {
+  const until = Date.now() + (cfg.round.ban_ms || 3600000);
+  for (const i of inputs) STATE.bans[`${String(i.txid).toLowerCase()}:${Number(i.vout)}`] = until;
+  saveState();
+}
+
 // A submission is accepted only if it is the SAME transaction: the txid commits to every input,
 // output, commitment and script, so equality means the participant signed what we published and
 // nothing else. combinerawtransaction then merges input signature data only, starting from OUR copy
@@ -466,20 +747,33 @@ async function submitSignature(r, cfg, body) {
   if (r.phase !== 'signing' || !r.tx) throw new Error('round is not collecting signatures');
   const g = r.registrations.get(String(body.registration_id || ''));
   if (!g) throw new Error('unknown registration');
-  const hex = String(body.tx_hex || '');
-  const decoded = await seqrpc('decoderawtransaction', [hex]);
-  if (decoded.txid !== r.tx.txid) throw new Error('that is a different transaction; refusing it');
-  const mine = new Set(g.inputs.map((i) => i.txid + ':' + i.vout));
-  let witnessed = 0;
-  decoded.vin.forEach((vin) => {
-    if (mine.has(vin.txid + ':' + vin.vout) && Array.isArray(vin.txinwitness) && vin.txinwitness.length) witnessed++;
-  });
-  if (witnessed !== g.inputs.length) throw new Error(`expected ${g.inputs.length} signed input(s), found ${witnessed}`);
-  g.signed = hex;
-  const done = [...r.registrations.values()].filter((x) => x.signed).length;
-  log(`round ${r.id}: signature ${done}/${r.registrations.size}`);
-  if (done === r.registrations.size) setImmediate(() => finishRound(r, cfg).catch((e) => failRound(r, cfg, e.message)));
-  return { ok: true, signed: done, of: r.registrations.size };
+  if (g.signed || g.signing) throw new Error('signature already submitted for this registration');
+  if (g.inputs.some((i) => isBanned(`${i.txid}:${i.vout}`))) {
+    throw new Error('registration inputs are excluded after an invalid signature');
+  }
+  g.signing = true;
+  try {
+    const hex = String(body.tx_hex || '');
+    const decoded = await seqrpc('decoderawtransaction', [hex]);
+    if (decoded.txid !== r.tx.txid) throw new Error('that is a different transaction; refusing it');
+    // Parse our own unsigned round transaction outside the participant-ban block so an internal
+    // coordinator parse failure can never blame or ban an honest submitter.
+    const parsedRoundTx = r.tx.parsed || parseElementsTxForSighash(r.tx.hex);
+    r.tx.parsed = parsedRoundTx;
+    try {
+      verifyRegistrationWitness(parsedRoundTx, decoded, g);
+    } catch (e) {
+      banInputs(g.inputs, cfg);
+      throw e;
+    }
+    g.signed = hex;
+    const done = [...r.registrations.values()].filter((x) => x.signed).length;
+    log(`round ${r.id}: signature ${done}/${r.registrations.size}`);
+    if (done === r.registrations.size) setImmediate(() => finishRound(r, cfg).catch((e) => failRound(r, cfg, e.message)));
+    return { ok: true, signed: done, of: r.registrations.size };
+  } finally {
+    g.signing = false;
+  }
 }
 
 async function finishRound(r, cfg) {
@@ -491,7 +785,23 @@ async function finishRound(r, cfg) {
   const withCoord = await seqrpc('signrawtransactionwithwallet', [r.tx.hex], cfg.seq.wallet);
   const combined = await seqrpc('combinerawtransaction', [[withCoord.hex, ...parts]]);
   const [test] = await seqrpc('testmempoolaccept', [[combined]]);
-  if (!test.allowed) throw new Error('assembled round was rejected: ' + test['reject-reason']);
+  if (!test.allowed) {
+    // Re-check whether any signed participant double-spent its input after submitting /sign, so
+    // failRound excludes the culprit instead of letting g.signed grant immunity. Distinguish a
+    // confirmed spent coin (`utxo === null`) from a transient RPC error (unknown — never ban).
+    for (const g of r.registrations.values()) {
+      for (const i of g.inputs) {
+        let utxo;
+        try {
+          utxo = await seqrpc('gettxout', [i.txid, i.vout, true]);
+        } catch {
+          continue;
+        }
+        if (utxo === null) { g.signed = null; break; }
+      }
+    }
+    throw new Error('assembled round was rejected: ' + test['reject-reason']);
+  }
   const txid = await seqrpc('sendrawtransaction', [combined]);
   r.txid = txid; r.phase = 'done'; r.finished = nowMs();
   STATE.history.unshift({ txid, at: Date.now(), participants: r.registrations.size, outputs: r.outputs.length, vsize: r.tx.vsize });
@@ -501,32 +811,35 @@ async function finishRound(r, cfg) {
 }
 
 // A round that dies in the signing phase has identifiable culprits — whoever registered inputs and
-// then did not sign. Those outpoints are excluded for a while so the same coin cannot stall round
-// after round. Earlier phases are NOT attributable (that is the blinding working as intended), so
-// nothing is banned for them.
+// then did not sign (or submitted an invalid signature / double-spent). Those outpoints are
+// excluded for a while so the same coin cannot stall round after round. Earlier phases are NOT
+// attributable (that is the blinding working as intended), so nothing is banned for them.
 function failRound(r, cfg, reason) {
   r.phase = 'failed'; r.error = reason; r.finished = nowMs();
   if (r.tx) {
     const until = Date.now() + (cfg.round.ban_ms || 3600000);
     for (const g of r.registrations.values()) {
       if (g.signed) continue;
-      for (const i of g.inputs) STATE.bans[i.txid + ':' + i.vout] = until;
+      for (const i of g.inputs) STATE.bans[`${String(i.txid).toLowerCase()}:${Number(i.vout)}`] = until;
     }
     saveState();
   }
   err(`round ${r.id} failed: ${reason}`);
 }
 function isBanned(key) {
-  const until = STATE.bans[key];
+  const k = String(key).toLowerCase();
+  const until = STATE.bans[k];
   if (!until) return false;
-  if (until < Date.now()) { delete STATE.bans[key]; return false; }
+  if (until < Date.now()) { delete STATE.bans[k]; return false; }
   return true;
 }
 function outpointInUse(key) {
+  const k = String(key).toLowerCase();
+  if (PENDING_OUTPOINTS.has(k)) return true;
   for (const r of ROUNDS.values()) {
     if (r.phase === 'done' || r.phase === 'failed') continue;
     for (const g of r.registrations.values()) {
-      if (g.inputs.some((i) => i.txid + ':' + i.vout === key)) return true;
+      if (g.inputs.some((i) => `${String(i.txid).toLowerCase()}:${Number(i.vout)}` === k)) return true;
     }
   }
   return false;
@@ -593,11 +906,65 @@ async function tick() {
 }
 
 // ---- HTTP -------------------------------------------------------------------
-function readBody(req) {
-  return new Promise((resolve) => {
-    let b = '';
-    req.on('data', (d) => { b += d; if (b.length > 1e7) req.destroy(); });
-    req.on('end', () => { try { resolve(b ? JSON.parse(b) : {}); } catch { resolve(null); } });
+export const MAX_BODY_BYTES = 262144;       // 256 KiB default cap for registration endpoints
+export const MAX_SIGN_BODY_BYTES = 1048576; // 1 MiB cap for /sign (a <100 kvB confidential round tx can reach ~600 KB hex)
+
+export function readBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let bytes = 0;
+    const chunks = [];
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      reject(e);
+    };
+    const succeed = (v) => {
+      if (settled) return;
+      settled = true;
+      resolve(v);
+    };
+
+    const declared = Number(req.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      const tooLarge = new Error(`request body exceeds ${maxBytes} bytes`);
+      tooLarge.statusCode = 413;
+      req.pause?.();
+      fail(tooLarge);
+      return;
+    }
+
+    req.on('data', (d) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(d) ? d : Buffer.from(String(d));
+      bytes += buf.length;
+      if (bytes > maxBytes) {
+        const tooLarge = new Error(`request body exceeds ${maxBytes} bytes`);
+        tooLarge.statusCode = 413;
+        req.pause?.();
+        fail(tooLarge);
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      const raw = chunks.length ? Buffer.concat(chunks).toString('utf8') : '';
+      chunks.length = 0;
+      if (!raw) return succeed({});
+      try {
+        const parsed = JSON.parse(raw);
+        succeed(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null);
+      } catch {
+        succeed(null);
+      }
+    });
+    req.on('error', (e) => fail(e));
+    req.on('aborted', () => fail(new Error('request aborted')));
+    req.on('close', () => {
+      if (!settled) fail(new Error('request closed before end'));
+    });
   });
 }
 function send(res, code, obj) {
@@ -645,7 +1012,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, ...(await registerOutput(r, CFG, b)) });
     }
     if (req.method === 'POST' && path === '/sign') {
-      const b = await readBody(req); if (!b) return send(res, 400, { ok: false, error: 'bad json' });
+      const b = await readBody(req, MAX_SIGN_BODY_BYTES); if (!b) return send(res, 400, { ok: false, error: 'bad json' });
       const r = ROUNDS.get(String(b.round_id || ''));
       if (!r) return send(res, 404, { ok: false, error: 'unknown round' });
       return send(res, 200, { ok: true, ...(await submitSignature(r, CFG, b)) });
@@ -654,7 +1021,20 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     // Registration errors are the user's business (wrong amount, spent coin, bad proof), so they are
     // returned verbatim; nothing here carries key material or another participant's data.
-    send(res, 400, { ok: false, error: e.message });
+    const code = e?.statusCode === 413 ? 413 : 400;
+    if (!res.headersSent) {
+      res.writeHead(code, {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+        ...(code === 413 ? { connection: 'close' } : {}),
+      });
+      res.end(JSON.stringify({ ok: false, error: e.message }), () => {
+        if (code === 413) req.destroy();
+      });
+      if (code === 413) setTimeout(() => { try { req.destroy(); } catch {} }, 100).unref?.();
+    } else {
+      try { req.destroy(); } catch {}
+    }
   }
 });
 
@@ -702,10 +1082,11 @@ export function __configureForTest(opts = {}) {
                          concurrent_open: 1, key_bits: 2048, ...(CFG.round || {}) };
   if (opts.seqrpc) seqrpc = opts.seqrpc;
   ROUNDS = opts.rounds || new Map();
+  PENDING_OUTPOINTS = new Set();
   STATE = opts.state || { bans: {}, history: [] };
   saveState = opts.saveState || (() => {});
   return { rounds: ROUNDS, state: STATE, cfg: CFG };
 }
-export { makeRound, registerInput, registerOutput, buildRoundTx, submitSignature, finishRound, failRound, ROUNDS, main as start, server };
+export { makeRound, registerInput, registerOutput, buildRoundTx, submitSignature, finishRound, failRound, outpointInUse, isBanned, ROUNDS, main as start, server };
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) main();
